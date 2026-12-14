@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+#
+# claude-remote: run Claude Code inside tmux on an always-on host, so closing
+# your laptop's lid cannot interrupt it.
+#
+# Why not just stop the laptop from sleeping: on macOS, preventing lid-close
+# sleep needs `pmset disablesleep`, which is root-only. On a managed laptop your
+# account may not be in the admin group, and then there is no unprivileged way
+# to hold the lid open. `caffeinate` does not help: it stops idle sleep, and lid
+# close is a separate code path that ignores it.
+#
+# So the session does not live on the laptop. Closing the lid drops the SSH
+# connection; tmux on the remote host does not care, and the work keeps running.
+# Run the same command again and you are back in the same session, scrollback
+# and all.
+#
+# Configure with /lidless:setup inside Claude Code, or by hand at
+# ~/.config/claude-remote/config (see examples/config).
+#
+set -uo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-remote"
+CONFIG_FILE="$CONFIG_DIR/config"
+
+# Config file first, environment second: an explicit env var always wins.
+if [ -r "$CONFIG_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$CONFIG_FILE"
+fi
+
+# Which CLI the session runs. codex-remote sets this to codex.
+AGENT="${CLAUDE_REMOTE_AGENT:-claude}"
+NAME="${CLAUDE_REMOTE_NAME:-claude-remote}"
+HOST="${CLAUDE_REMOTE_HOST:-${host:-}}"
+# No colon on purpose: CLAUDE_REMOTE_FALLBACK= (set but empty) disables the
+# fallback, which is the control that proves the fallback is carrying a
+# connection rather than the direct route.
+FALLBACK_HOST="${CLAUDE_REMOTE_FALLBACK-${fallback_host:-}}"
+SESSION="${CLAUDE_REMOTE_SESSION:-${session:-main}}"
+WORKDIR="${CLAUDE_REMOTE_WORKDIR:-${workdir:-\$HOME}}"
+# claude_bin only names the claude CLI; any other agent passes its path here.
+if [ "$AGENT" = claude ]; then
+  AGENT_BIN="${CLAUDE_REMOTE_BIN:-${claude_bin:-}}"
+else
+  AGENT_BIN="${CLAUDE_REMOTE_BIN:-}"
+fi
+TMUX_BIN="${CLAUDE_REMOTE_TMUX:-${tmux_bin:-}}"
+
+SSH_OPTS="-o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+VIA=""
+VIA_ANNOUNCED=""
+HOST_EXPLICIT=""
+
+usage() {
+  cat <<USAGE
+$NAME: run $AGENT in tmux on an always-on host, so a closed lid cannot stop it.
+
+usage: $NAME [attach] [-h host] [-s session] [-- $AGENT args...]
+       $NAME list                 sessions running on the host
+       $NAME status               reachability, route taken, uptime, sessions
+       $NAME doctor               check every link in the chain separately
+       $NAME kill <session>       end a remote session
+       $NAME run <session> <cmd>  start a detached command session
+       $NAME help                 this text (also --help, or -h on its own)
+
+Switches:
+  -s <session>   attach to that session, or create it if it does not exist
+  -h <host>      use another SSH host and skip the fallback
+  -- <args>      pass the rest to $AGENT when a new session is created
+
+Config:  $CONFIG_FILE
+Current: host=${HOST:-<unset>} fallback=${FALLBACK_HOST:-<none>} session=$SESSION workdir=$WORKDIR
+
+Ctrl-b d detaches and leaves the session running. Re-run '$NAME' to reattach.
+USAGE
+}
+
+die() { echo "$NAME: $*" >&2; exit 1; }
+
+# Session names end up in tmux targets and a /tmp path on the host.
+safe_name() {
+  case "$1" in
+    ''|*[!A-Za-z0-9_.-]*) echo "$NAME: invalid session name: '$1' (letters, digits, . _ - only)" >&2; exit 2 ;;
+  esac
+}
+
+require_config() {
+  [ -n "$HOST" ] || die "no remote host configured.
+  Run /lidless:setup inside Claude Code, set CLAUDE_REMOTE_HOST,
+  or write 'host=...' into $CONFIG_FILE"
+}
+
+# shellcheck disable=SC2086
+rsh() { ssh $SSH_OPTS -o BatchMode=yes "$HOST" "$@"; }
+
+# Sets HOST to whichever route actually answers, quietly. Returns 1 if none do.
+#
+# A home-LAN or VLAN address works at home and times out everywhere else. A
+# fallback host that IS reachable from anywhere (a box on your tailnet, a public
+# bastion) and can reach the target is the hop. Direct is tried first: when it
+# works it is one fewer moving part.
+resolve_host() {
+  rsh true 2>/dev/null && return 0
+  [ -n "$FALLBACK_HOST" ] || return 1
+  [ "$FALLBACK_HOST" != "$HOST" ] || return 1
+  direct_host="$HOST"
+  HOST="$FALLBACK_HOST"
+  if rsh true 2>/dev/null; then
+    VIA="$FALLBACK_HOST"
+    return 0
+  fi
+  HOST="$direct_host"
+  return 1
+}
+
+require_host() {
+  require_config
+  if ! resolve_host; then
+    echo "$NAME: cannot reach '$HOST' over SSH." >&2
+    if [ -n "$FALLBACK_HOST" ]; then
+      echo "  Direct route and fallback '$FALLBACK_HOST' both failed." >&2
+    else
+      echo "  No fallback host is configured." >&2
+    fi
+    echo "  Check key auth works: ssh $HOST true" >&2
+    exit 1
+  fi
+  if [ -n "$VIA" ] && [ -z "$VIA_ANNOUNCED" ]; then
+    VIA_ANNOUNCED=1
+    echo "$NAME: direct route unavailable, hopping via $VIA." >&2
+  fi
+  return 0
+}
+
+# A non-interactive `ssh host command` gets a minimal PATH, so a bare
+# `command -v tmux` can come back empty on a host where tmux is installed. Probe
+# the usual prefixes too: Homebrew (Apple silicon and Intel), Linux, NixOS, and
+# ~/.local/bin, where Claude Code's native installer puts it.
+discover_remote() {
+  what="$1"
+  rsh "command -v $what 2>/dev/null || for p in \
+    /opt/homebrew/bin/$what \
+    /usr/local/bin/$what \
+    /usr/bin/$what \
+    /run/current-system/sw/bin/$what \
+    \$HOME/.local/bin/$what; do
+      [ -x \"\$p\" ] && echo \"\$p\" && break
+    done" 2>/dev/null | head -1
+}
+
+resolve_bins() {
+  if [ -z "$TMUX_BIN" ]; then
+    TMUX_BIN="$(discover_remote tmux)"
+    [ -n "$TMUX_BIN" ] || die "tmux not found on '$HOST'.
+  Install it there, or set tmux_bin=... in $CONFIG_FILE
+  tmux is what keeps the session alive after your lid closes."
+  fi
+  if [ -z "$AGENT_BIN" ]; then
+    AGENT_BIN="$(discover_remote "$AGENT")"
+    [ -n "$AGENT_BIN" ] || die "$AGENT not found on '$HOST'.
+  Install it there, or set its path in $CONFIG_FILE"
+  fi
+}
+
+# Ghostty and kitty announce their own terminal type (xterm-ghostty,
+# xterm-kitty). A host without that terminfo entry makes tmux exit at once with
+# "missing or unsuitable terminal" and the connection just closes. So copy the
+# local entry over, once per host and type (tic writes it to ~/.terminfo there,
+# using Homebrew's ncurses when present since that is what Homebrew tmux links
+# against). If that cannot be done, fall back to xterm-256color, which every
+# host has.
+ensure_terminfo() {
+  case "${TERM:-}" in
+    ""|dumb|xterm|xterm-256color|screen|screen-*|tmux|tmux-*) return 0 ;;
+  esac
+  case "$TERM" in *[!A-Za-z0-9._+-]*) TERM=xterm-256color; export TERM; return 0 ;; esac
+  mark_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-remote"
+  mark="$mark_dir/terminfo-$HOST-$TERM"
+  [ -f "$mark" ] && return 0
+  src=$(infocmp -x "$TERM" 2>/dev/null) || src=""
+  # shellcheck disable=SC2086
+  if [ -n "$src" ] && printf '%s\n' "$src" | ssh $SSH_OPTS -o BatchMode=yes "$HOST" \
+      "i=infocmp; t=tic; if [ -x /opt/homebrew/opt/ncurses/bin/tic ]; then i=/opt/homebrew/opt/ncurses/bin/infocmp; t=/opt/homebrew/opt/ncurses/bin/tic; fi; \"\$i\" -x '$TERM' >/dev/null 2>&1 || \"\$t\" -x - && \"\$i\" -x '$TERM' >/dev/null 2>&1"; then
+    mkdir -p "$mark_dir" && : > "$mark"
+    return 0
+  fi
+  echo "$NAME: $HOST has no terminfo for $TERM and it could not be copied; using xterm-256color." >&2
+  TERM=xterm-256color; export TERM
+}
+
+# The remote command that attaches. A tmux client with no UTF-8 locale draws
+# every non-ASCII cell as "_" (statusline icons, rounded corners), and one that
+# does not advertise RGB flattens truecolor grays. Whether ssh carries LANG over
+# depends on the client (macOS sends it, many Linux setups do not), so the
+# attach forces both: -u marks the client UTF-8, LANG covers a server started
+# from this connection, and -T RGB is passed when the local terminal has
+# truecolor.
+attach_cmd() {
+  flags="-u"
+  case "${COLORTERM:-}" in truecolor|24bit) flags="$flags -T RGB" ;; esac
+  # -A: attach if the session exists, create it otherwise. That makes the
+  # command idempotent, so reconnecting after a lid close is the same verb.
+  # $WORKDIR, $AGENT_BIN and $LANG are expanded by the remote shell, so they go
+  # through double quotes. Single quotes would hand tmux a literal "$HOME" and
+  # the session would die instantly, which looks like it never started.
+  printf '%s' "LANG=\"\${LANG:-en_US.UTF-8}\" $TMUX_BIN $flags new-session -A -s '$SESSION' -c \"$WORKDIR\" \"$AGENT_BIN$1\""
+}
+
+cmd_attach() {
+  require_host
+  resolve_bins
+  ensure_terminfo
+  extra=""
+  [ "$#" -gt 0 ] && extra=" $*"
+  echo "Attaching to '$SESSION' on $HOST (Ctrl-b d to detach and leave it running)..."
+  # shellcheck disable=SC2086
+  exec ssh $SSH_OPTS -t "$HOST" "$(attach_cmd "$extra")"
+}
+
+# Ships the command as a remote script rather than interpolating it into a tmux
+# argument. Nested quoting through ssh, sh, tmux and sh again mangles anything
+# with $(), quotes or redirection, and fails by starting a session that dies
+# immediately, which looks a lot like success.
+cmd_run() {
+  name="${1:-}"; [ "$#" -gt 0 ] && shift
+  safe_name "$name"
+  [ "$#" -gt 0 ] || { echo "usage: $NAME run <session> <command>" >&2; exit 2; }
+  require_host
+  resolve_bins
+  remote="/tmp/claude-remote-$name.sh"
+  printf '#!/bin/sh\n%s\n' "$*" | rsh "cat > '$remote' && chmod +x '$remote'"
+  rsh "$TMUX_BIN new-session -d -s '$name' -c \"$WORKDIR\" '$remote'" \
+    && echo "Started detached session '$name' on $HOST."
+}
+
+cmd_list() {
+  require_host
+  resolve_bins
+  out=$(rsh "$TMUX_BIN ls 2>/dev/null")
+  if [ -n "$out" ]; then echo "$out"; else echo "(no sessions on $HOST)"; fi
+}
+
+battery_check='pmset -g batt 2>/dev/null | grep -q InternalBattery && echo "HAS A BATTERY: this host may itself sleep" || echo "no battery, always on"'  # pipefail-grep-ok: the pipe runs in the remote shell
+
+cmd_status() {
+  require_config
+  printf 'host      : %s\n' "$HOST"
+  if resolve_host; then
+    if [ -n "$VIA" ]; then
+      printf 'ssh       : reachable via %s\n' "$VIA"
+      VIA_ANNOUNCED=1
+    else
+      printf 'ssh       : reachable (direct)\n'
+    fi
+    printf 'remote up : %s\n' "$(rsh 'uptime' | sed 's/.*up //;s/,.*users.*//')"
+    printf 'lid risk  : %s\n' "$(rsh "$battery_check")"
+    printf 'sessions  :\n'
+    cmd_list | sed 's/^/  /'
+  else
+    printf 'ssh       : UNREACHABLE\n'
+  fi
+}
+
+cmd_kill() {
+  name="${1:-}"
+  safe_name "$name"
+  require_host
+  resolve_bins
+  rsh "$TMUX_BIN kill-session -t '$name'" && echo "Killed '$name' on $HOST."
+}
+
+# Checks each link separately, so a failure names the thing that is broken
+# instead of reporting "cannot connect".
+cmd_doctor() {
+  rc=0
+  printf 'config file   : '
+  if [ -r "$CONFIG_FILE" ]; then echo "$CONFIG_FILE"; else echo "none ($CONFIG_FILE), using environment"; fi
+
+  printf 'host set      : '
+  if [ -n "$HOST" ]; then echo "$HOST"; else echo "NOT SET"; return 1; fi
+
+  printf 'ssh key auth  : '
+  if resolve_host; then
+    if [ -n "$VIA" ]; then echo "ok (via $VIA)"; else echo "ok (direct)"; fi
+  else
+    echo "FAILED: try ssh $HOST true"
+    return 1
+  fi
+
+  printf 'remote tmux   : '
+  t="${TMUX_BIN:-$(discover_remote tmux)}"
+  if [ -n "$t" ]; then echo "$t"; else echo "NOT FOUND: install tmux on $HOST"; rc=1; fi
+
+  printf 'remote %-7s: ' "$AGENT"
+  c="${AGENT_BIN:-$(discover_remote "$AGENT")}"
+  if [ -n "$c" ]; then echo "$c"; else echo "NOT FOUND: install $AGENT on $HOST"; rc=1; fi
+
+  printf 'workdir       : '
+  if rsh "[ -d \"$WORKDIR\" ]" 2>/dev/null; then echo "$WORKDIR"; else echo "$WORKDIR (does not exist on $HOST)"; rc=1; fi
+
+  printf 'always-on     : '
+  rsh "$battery_check" 2>/dev/null
+
+  return $rc
+}
+
+action="attach"
+case "${1:-}" in
+  attach|list|status|kill|run|doctor) action="$1"; shift ;;
+  --help|help) usage; exit 0 ;;
+  # -h is also the host switch: only a bare -h, with nothing after it, is help.
+  -h) [ "$#" -lt 2 ] && { usage; exit 0; } ;;
+esac
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; HOST="$2"; HOST_EXPLICIT=1; shift 2 ;;
+    -s) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; SESSION="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+safe_name "$SESSION"
+
+# An explicit -h means the caller picked the route on purpose, so do not
+# silently hop somewhere else.
+[ -n "$HOST_EXPLICIT" ] && FALLBACK_HOST=""
+
+case "$action" in
+  attach) cmd_attach "$@" ;;
+  list)   cmd_list ;;
+  status) cmd_status ;;
+  kill)   cmd_kill "$@" ;;
+  run)    cmd_run "$@" ;;
+  doctor) cmd_doctor ;;
+  *)      usage; exit 2 ;;
+esac

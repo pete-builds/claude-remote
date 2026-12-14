@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+#
+# codex-remote: claude-remote for the OpenAI Codex CLI. Same host, same
+# fallback, same config file; the session runs codex instead of claude and is
+# named codex-main by default so the two never share a tmux session.
+#
+# Overrides: CODEX_REMOTE_HOST, CODEX_REMOTE_SESSION, CODEX_REMOTE_BIN, or
+# codex_bin=... in ~/.config/claude-remote/config.
+#
+set -uo pipefail
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/claude-remote/config"
+codex_bin=""
+if [ -r "$config" ]; then
+  # shellcheck source=/dev/null
+  . "$config"
+fi
+
+# Find claude-remote next to the real file, following a ~/.local/bin symlink.
+# A loop, not readlink -f, which older macOS lacks.
+src="$0"
+while [ -L "$src" ]; do
+  link="$(readlink "$src")"
+  case "$link" in /*) src="$link" ;; *) src="$(dirname "$src")/$link" ;; esac
+done
+here="$(cd "$(dirname "$src")" && pwd)"
+
+export CLAUDE_REMOTE_AGENT=codex
+export CLAUDE_REMOTE_NAME=codex-remote
+export CLAUDE_REMOTE_SESSION="${CODEX_REMOTE_SESSION:-codex-main}"
+[ -n "${CODEX_REMOTE_HOST:-}" ] && export CLAUDE_REMOTE_HOST="$CODEX_REMOTE_HOST"
+# Never inherit claude_bin: that path points at the wrong CLI.
+export CLAUDE_REMOTE_BIN="${CODEX_REMOTE_BIN:-$codex_bin}"
+
+exec "$here/claude-remote" "$@"

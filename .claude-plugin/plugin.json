@@ -1,0 +1,21 @@
+{
+  "name": "lidless",
+  "description": "Keep a Claude Code session alive in tmux on an always-on host, so closing your laptop lid cannot kill a long run.",
+  "version": "0.2.0",
+  "author": {
+    "name": "Pete Stergion",
+    "url": "https://github.com/pete-builds"
+  },
+  "homepage": "https://github.com/pete-builds/claude-remote",
+  "repository": "https://github.com/pete-builds/claude-remote",
+  "license": "MIT",
+  "keywords": [
+    "tmux",
+    "ssh",
+    "remote",
+    "session",
+    "laptop",
+    "sleep",
+    "codex"
+  ]
+}

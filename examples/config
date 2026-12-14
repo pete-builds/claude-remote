@@ -1,0 +1,10 @@
+# ~/.config/claude-remote/config  (shell syntax, sourced by claude-remote)
+# Only host is required. Every key has a CLAUDE_REMOTE_* env var that wins.
+
+host=homebox                 # ssh alias or address of the always-on machine
+# fallback_host=homebox-jump # tried when host times out (see ssh_config)
+session=main
+workdir=$HOME/code           # expanded on the remote host, not here
+# tmux_bin=/opt/homebrew/bin/tmux       only if discovery fails
+# claude_bin=$HOME/.local/bin/claude    only if discovery fails
+# codex_bin=$HOME/.local/bin/codex      used by codex-remote

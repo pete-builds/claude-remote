@@ -1,0 +1,23 @@
+{
+  "name": "lidless",
+  "description": "lidless: the claude-remote and codex-remote commands as a Claude Code plugin.",
+  "owner": {
+    "name": "Pete Stergion",
+    "url": "https://github.com/pete-builds"
+  },
+  "plugins": [
+    {
+      "name": "lidless",
+      "source": "./",
+      "description": "Keep a Claude Code session alive in tmux on an always-on host, so closing your laptop lid cannot kill a long run.",
+      "keywords": [
+        "tmux",
+        "ssh",
+        "remote",
+        "session",
+        "laptop",
+        "sleep"
+      ]
+    }
+  ]
+}

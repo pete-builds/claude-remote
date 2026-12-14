@@ -1,0 +1,24 @@
+# ~/.ssh/config fragment for claude-remote.
+#
+# homebox: the always-on machine, by its LAN address. Works at home only.
+Host homebox
+    HostName 192.168.1.50
+    User you
+    IdentityFile ~/.ssh/id_ed25519
+    ServerAliveInterval 15
+
+# jumpbox: a different machine that is reachable from anywhere (on Tailscale,
+# or a public bastion) and can itself reach homebox's network.
+Host jumpbox
+    HostName jumpbox.your-tailnet.ts.net
+    User you
+    IdentityFile ~/.ssh/id_ed25519
+
+# homebox-jump: homebox, reached through jumpbox. Set fallback_host to this.
+# Note the jump names jumpbox's tailnet alias: a LAN-only alias for the jump
+# host would fail off-LAN for the same reason the direct route does.
+Host homebox-jump
+    HostName 192.168.1.50
+    User you
+    IdentityFile ~/.ssh/id_ed25519
+    ProxyJump jumpbox
